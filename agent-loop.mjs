@@ -359,10 +359,33 @@ function formatToolFeedback(items, maxChars) {
 function limitText(stopReason, trace, maxChars) {
   const why = stopReason === "timeout"
     ? "I stopped because this took too long."
-    : "I stopped after the tool step limit.";
+    : stopReason === "repeat"
+      ? "I stopped because the same tool was requested with the same arguments again."
+      : "I stopped after the tool step limit.";
   const last = trace[trace.length - 1];
   if (!last) return why;
   return `${why}\n\nLast tool (${last.tool}): ${truncateToolOutput(last.result, Math.min(maxChars, 2000))}`;
+}
+
+// Compare tool calls so a model that asks for the same work again does not loop.
+function stableJson(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+  }
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value === undefined) return "null";
+  try { return JSON.stringify(value); }
+  catch { return "null"; }
+}
+
+function callKey(name, args) {
+  const clean = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  return `${String(name || "")}:${stableJson(clean)}`;
+}
+
+function findPriorCall(trace, name, args) {
+  const key = callKey(name, args);
+  return trace.find((row) => callKey(row.tool, row.args) === key) || null;
 }
 
 export async function runAgentLoop(options = {}) {
@@ -371,9 +394,9 @@ export async function runAgentLoop(options = {}) {
   const originalMessages = messages.map((message) => ({ ...message }));
   const tools = Array.isArray(options.tools) ? options.tools : [];
   const executeTool = options.executeTool;
-  // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-  // const maxSteps = clamp(options.maxSteps, DEFAULT_MAX_STEPS, 1, 32);
-  const maxSteps = 1;
+  // Audrey asked on 2026-11-28 to turn the multi-step loop back on, capped at
+  // 8 steps, with a guard so the same tool plus the same arguments is not run again.
+  const maxSteps = clamp(options.maxSteps, DEFAULT_MAX_STEPS, 1, 32);
   const deadline = Date.now() + clamp(options.timeoutMs, DEFAULT_TIMEOUT_MS, 1000, 600000);
   const maxOutputChars = clamp(options.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, 200, 100000);
   const confirmRequired = new Set(Array.isArray(options.confirmRequired) ? options.confirmRequired : CONFIRM_REQUIRED_TOOLS);
@@ -432,10 +455,38 @@ export async function runAgentLoop(options = {}) {
     trace.push({ step: steps, tool: outcome.name, args: outcome.args, result: outcome.result, ...extra });
   };
 
+  const answerAfterRepeat = async (repeats = [], extraFeedback = []) => {
+    stopReason = "repeat";
+    const lines = [];
+    if (extraFeedback.length > 0) lines.push(formatToolFeedback(extraFeedback, maxOutputChars));
+    lines.push("I already ran this tool with the same arguments, so I did not run it again.");
+    for (const item of repeats) {
+      const prior = findPriorCall(trace, item.name, item.args);
+      if (prior) lines.push(`Earlier ${prior.tool} result: ${truncateToolOutput(prior.result, maxOutputChars)}`);
+    }
+    lines.push("");
+    lines.push("Answer the user now from the results you have. Do not call the same tool with the same arguments again.");
+    messages.push({ role: "user", content: lines.join("\n") });
+    if (Date.now() <= deadline) {
+      try {
+        const response = await options.chat(messages, [], { nativeTools: false });
+        addUsage(usage, response && response.usage);
+        const message = response && response.message ? response.message : {};
+        const content = typeof message.content === "string" ? message.content : "";
+        const native = normalizeNativeCalls(message.tool_calls);
+        const parsed = parseTextToolCalls(content);
+        const stillCalling = native.length > 0
+          || parsed.calls.length > 0
+          || (Array.isArray(parsed.plan) && parsed.plan.length > 0);
+        if (!stillCalling && content.trim()) {
+          return { text: content, trace, steps, stopReason: "repeat", usage };
+        }
+      } catch { /* use the clear message below */ }
+    }
+    return { text: limitText("repeat", trace, maxOutputChars), trace, steps, stopReason: "repeat", usage };
+  };
+
   try {
-    // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-    // Kept as `while` so the tools-unsupported retry `continue` still parses, but
-    // maxSteps is 1 and tool results are not fed back into another model round.
     while (steps < maxSteps && Date.now() <= deadline) {
       let response;
       try {
@@ -451,25 +502,57 @@ export async function runAgentLoop(options = {}) {
       const message = response && response.message ? response.message : {};
       const nativeCalls = normalizeNativeCalls(message.tool_calls);
       if (nativeCalls.length > 0) {
-        steps += 1;
+        const prepared = nativeCalls.map((call) => {
+          const name = call.function.name;
+          const raw = parseArguments(call.function.arguments);
+          return { call, name, raw, args: expandArgs(name, raw) };
+        });
+        const fresh = [];
+        const repeats = [];
+        const seenKeys = new Set();
+        for (const item of prepared) {
+          const key = callKey(item.name, item.args);
+          if (findPriorCall(trace, item.name, item.args)) repeats.push(item);
+          else if (seenKeys.has(key)) repeats.push(item);
+          else { seenKeys.add(key); fresh.push(item); }
+        }
+        // Same-turn exact duplicates of a brand-new call are just de-duplicated,
+        // not treated as a loop. A match against an earlier step is a repeat.
+        const loopRepeats = repeats.filter((item) => findPriorCall(trace, item.name, item.args));
+        if (fresh.length > 0) steps += 1;
         messages.push({
           role: "assistant",
           content: message.content ?? null,
           tool_calls: nativeCalls,
         });
-        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-        // const outcomes = await Promise.all(nativeCalls.map((call) => invokeOne(call.function.name, parseArguments(call.function.arguments))));
-        const outcomes = await Promise.all(nativeCalls.slice(0, 1).map((call) => invokeOne(call.function.name, parseArguments(call.function.arguments))));
-        outcomes.forEach((outcome, index) => {
-          record(outcome, { via: "native" });
+        const outcomesByIndex = new Map();
+        if (fresh.length > 0) {
+          const outcomes = await Promise.all(fresh.map((item) => invokeOne(item.name, item.raw)));
+          outcomes.forEach((outcome, index) => {
+            record(outcome, { via: "native" });
+            outcomesByIndex.set(fresh[index].call.id, outcome);
+          });
+        }
+        for (const item of prepared) {
+          const prior = findPriorCall(trace, item.name, item.args);
+          const outcome = outcomesByIndex.get(item.call.id) || {
+            name: item.name,
+            args: item.args,
+            result: {
+              success: false,
+              error: "This tool was already run with the same arguments and was not run again.",
+              alreadyRan: true,
+              previous: prior ? prior.result : undefined,
+            },
+          };
           messages.push({
             role: "tool",
-            tool_call_id: nativeCalls[index].id,
+            tool_call_id: item.call.id,
             content: truncateToolOutput(outcome.result, maxOutputChars),
           });
-        });
-        // continue;
-        return { text: formatToolFeedback(outcomes, maxOutputChars), trace, steps, stopReason: "disabled_loop", usage };
+        }
+        if (loopRepeats.length > 0) return await answerAfterRepeat(loopRepeats);
+        continue;
       }
 
       const content = typeof message.content === "string" ? message.content : "";
@@ -481,39 +564,59 @@ export async function runAgentLoop(options = {}) {
 
       messages.push({ role: "assistant", content });
       const feedback = [];
+      let hitRepeat = false;
+      const repeats = [];
       if (hasPlan) {
         const prior = {};
-        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-        // for (let i = 0; i < parsed.plan.length; i++) {
-        for (let i = 0; i < Math.min(1, parsed.plan.length); i++) {
+        for (let i = 0; i < parsed.plan.length; i++) {
           if (steps >= maxSteps || Date.now() > deadline) {
             stopReason = Date.now() > deadline ? "timeout" : "max_steps";
             break;
           }
           const step = parsed.plan[i] || {};
           const stepNum = step.step || i + 1;
+          const raw = resolvePlanParams(step.params || {}, prior);
+          const name = step.tool;
+          const args = expandArgs(name, raw);
+          if (findPriorCall(trace, name, args)) {
+            hitRepeat = true;
+            repeats.push({ name, args });
+            break;
+          }
           steps += 1;
-          const outcome = await invokeOne(step.tool, resolvePlanParams(step.params || {}, prior));
+          const outcome = await invokeOne(name, raw);
           prior[`step${stepNum}`] = outcome.result;
           record(outcome, { via: "task_plan", planStep: stepNum, description: step.description || "" });
           feedback.push(outcome);
           if (outcome.result && outcome.result.success === false) break;
         }
       }
-      if (parsed.calls.length > 0 && steps < maxSteps && Date.now() <= deadline) {
-        steps += 1;
-        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-        // const outcomes = await Promise.all(parsed.calls.map((call) => invokeOne(call.name, call.args)));
-        const outcomes = await Promise.all(parsed.calls.slice(0, 1).map((call) => invokeOne(call.name, call.args)));
-        outcomes.forEach((outcome) => {
-          record(outcome, { via: "text" });
-          feedback.push(outcome);
-        });
+      if (parsed.calls.length > 0 && !hitRepeat && steps < maxSteps && Date.now() <= deadline) {
+        const items = parsed.calls.map((call) => ({
+          name: call.name,
+          raw: call.args,
+          args: expandArgs(call.name, call.args),
+        }));
+        const fresh = [];
+        const seenKeys = new Set();
+        for (const item of items) {
+          const key = callKey(item.name, item.args);
+          if (findPriorCall(trace, item.name, item.args)) { hitRepeat = true; repeats.push(item); }
+          else if (seenKeys.has(key)) { /* same-turn duplicate of a new call */ }
+          else { seenKeys.add(key); fresh.push(item); }
+        }
+        if (fresh.length > 0) {
+          steps += 1;
+          const outcomes = await Promise.all(fresh.map((item) => invokeOne(item.name, item.raw)));
+          outcomes.forEach((outcome) => {
+            record(outcome, { via: "text" });
+            feedback.push(outcome);
+          });
+        }
       }
+      if (hitRepeat) return await answerAfterRepeat(repeats, feedback);
       if (feedback.length > 0) {
-        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
-        // messages.push({ role: "user", content: formatToolFeedback(feedback, maxOutputChars) });
-        return { text: formatToolFeedback(feedback, maxOutputChars), trace, steps, stopReason: "disabled_loop", usage };
+        messages.push({ role: "user", content: formatToolFeedback(feedback, maxOutputChars) });
       }
     }
   } catch (err) {

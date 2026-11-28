@@ -162,9 +162,10 @@ test("the step cap stops a model that keeps calling tools", async () => {
       runs += 1;
       return { success: true, n: runs };
     },
+    // Different arguments each time so the repeat guard does not fire first.
     chat: async () => {
       chats += 1;
-      return toolMessage(`c${chats}`, "ping", {});
+      return toolMessage(`c${chats}`, "ping", { n: chats });
     },
   });
   assert.equal(chats, 2);
@@ -407,4 +408,56 @@ test("the loop runs an unclosed tool_call from a model with no native tool calls
     chat: async () => ({ message: { content: '<tool_call>{"tool":"list_skills","params":{}}', tool_calls: [] } }),
   });
   assert.deepEqual(seen, [{ name: "list_skills", args: {} }]);
+});
+
+test("the same tool with the same arguments is not run a second time", async () => {
+  let chats = 0;
+  const runs = [];
+  const result = await runAgentLoop({
+    messages: [{ role: "user", content: "look it up" }],
+    maxSteps: 8,
+    confirmRequired: [],
+    executeTool: async (name, args) => {
+      runs.push({ name, args });
+      return { success: true, hit: args.q, n: runs.length };
+    },
+    tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }],
+    chat: async (messages) => {
+      chats += 1;
+      const last = messages[messages.length - 1];
+      if (last.role === "user" && /same arguments/.test(String(last.content))) {
+        return { message: { content: "I already looked that up: lidar-note." } };
+      }
+      return toolMessage(`c${chats}`, "lookup", { q: "lidar-note" });
+    },
+  });
+  assert.equal(runs.length, 1);
+  assert.equal(result.steps, 1);
+  assert.equal(result.stopReason, "repeat");
+  assert.equal(result.text, "I already looked that up: lidar-note.");
+  assert.ok(chats >= 2);
+});
+
+test("the same failing call twice in a row also stops the loop", async () => {
+  const runs = [];
+  const result = await runAgentLoop({
+    messages: [{ role: "user", content: "look it up" }],
+    maxSteps: 8,
+    confirmRequired: [],
+    nativeTools: false,
+    executeTool: async (name, args) => {
+      runs.push({ name, args });
+      return { success: false, error: "not found" };
+    },
+    chat: async (messages) => {
+      const last = messages[messages.length - 1];
+      if (last.role === "user" && /same arguments/.test(String(last.content))) {
+        return { message: { content: "I could not find it." } };
+      }
+      return { message: { content: 'TOOL:lookup:{"q":"missing"}' } };
+    },
+  });
+  assert.equal(runs.length, 1);
+  assert.equal(result.stopReason, "repeat");
+  assert.equal(result.text, "I could not find it.");
 });
