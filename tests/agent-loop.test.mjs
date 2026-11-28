@@ -325,3 +325,86 @@ test("the tool schema list includes the seven execution tools", () => {
   assert.ok(CONFIRM_REQUIRED_TOOLS.includes("github_merge_pr"));
   assert.ok(CONFIRM_REQUIRED_TOOLS.includes("do_restart_app"));
 });
+
+// ── Tolerant text tool calls (Gemma 3 has no tool-call tokens) ───────────────
+
+test("a tool_call with no closing tag is still read (the failure seen with Gemma 3 4B)", () => {
+  const parsed = parseTextToolCalls('<tool_call>{"tool":"list_skills","params":{}}');
+  assert.deepEqual(parsed.calls, [{ name: "list_skills", args: {} }]);
+});
+
+test("a closing tag that was cut off does not matter", () => {
+  for (const tail of ["</", "</tool", "</tool_c", "</tool_call"]) {
+    const parsed = parseTextToolCalls(`<tool_call>{"tool":"lookup","params":{"q":"a"}}${tail}`);
+    assert.deepEqual(parsed.calls, [{ name: "lookup", args: { q: "a" } }], tail);
+  }
+});
+
+test("name/arguments, parameters, args, and a function object are all accepted", () => {
+  const cases = [
+    '<tool_call>{"name":"lookup","arguments":{"q":1}}',
+    '<tool_call>{"name":"lookup","parameters":{"q":1}}</tool_call>',
+    '<tool_call>{"tool":"lookup","args":{"q":1}}',
+    '<tool_call>{"function":{"name":"lookup","arguments":{"q":1}}}',
+    '<tool_call>{"name":"lookup","arguments":"{\\"q\\":1}"}</tool_call>',
+  ];
+  for (const text of cases) {
+    assert.deepEqual(parseTextToolCalls(text).calls, [{ name: "lookup", args: { q: 1 } }], text);
+  }
+});
+
+test("a code fence inside the tag, or words before and after, are ignored", () => {
+  const fenced = parseTextToolCalls('<tool_call>\n```json\n{"tool":"lookup","params":{"q":"x"}}\n```\n</tool_call>');
+  assert.deepEqual(fenced.calls, [{ name: "lookup", args: { q: "x" } }]);
+  const chatty = parseTextToolCalls('Sure, one moment.\n<tool_call>{"tool":"lookup","params":{"q":"a } { b"}} I will tell you what I find!');
+  assert.deepEqual(chatty.calls, [{ name: "lookup", args: { q: "a } { b" } }]);
+});
+
+test("two unclosed tags give two calls", () => {
+  const parsed = parseTextToolCalls('<tool_call>{"tool":"a","params":{}}\n<tool_call>{"tool":"b","params":{"n":2}}');
+  assert.deepEqual(parsed.calls.map((call) => call.name), ["a", "b"]);
+  assert.deepEqual(parsed.calls[1].args, { n: 2 });
+});
+
+test("code-fenced JSON and a bare JSON reply are read when they look like a tool call", () => {
+  const fenced = parseTextToolCalls('Okay:\n```json\n{"name":"lookup","parameters":{"q":2}}\n```');
+  assert.deepEqual(fenced.calls, [{ name: "lookup", args: { q: 2 } }]);
+  const toolCodeFence = parseTextToolCalls('```tool_code\n{"tool":"lookup","params":{"q":3}}\n```');
+  assert.deepEqual(toolCodeFence.calls, [{ name: "lookup", args: { q: 3 } }]);
+  const bare = parseTextToolCalls('{"name":"lookup","arguments":{"q":4}} Let me know if that works.');
+  assert.deepEqual(bare.calls, [{ name: "lookup", args: { q: 4 } }]);
+});
+
+test("ordinary JSON in an answer is not run as a tool", () => {
+  assert.deepEqual(parseTextToolCalls('Here is an example:\n```json\n{"name":"John","age":3}\n```').calls, []);
+  assert.deepEqual(parseTextToolCalls('{"name":"John","age":3}').calls, []);
+  assert.deepEqual(parseTextToolCalls("The tool_call tag is how I would ask. Nothing to run.").calls, []);
+  assert.deepEqual(parseTextToolCalls("").calls, []);
+  assert.deepEqual(parseTextToolCalls(undefined).calls, []);
+});
+
+test("a call cut off in the middle of its arguments is never guessed", () => {
+  const parsed = parseTextToolCalls('<tool_call>{"tool":"send_email","params":{"to":"a@b.c","subject":"Hi');
+  assert.deepEqual(parsed.calls, []);
+});
+
+test("TOOL: lines and task plans still work next to the new forms", () => {
+  const parsed = parseTextToolCalls('TOOL:lookup:{"q":"a"}\n<tool_call>{"tool":"other","params":{"n":1}}\n<task_plan>[{"step":1,"tool":"create_pdf","params":{}}]</task_plan>');
+  assert.deepEqual(parsed.calls.map((call) => call.name), ["other", "lookup"]);
+  assert.equal(parsed.plan[0].tool, "create_pdf");
+});
+
+test("the loop runs an unclosed tool_call from a model with no native tool calls", async () => {
+  const seen = [];
+  await runAgentLoop({
+    messages: [{ role: "user", content: "what skills do you have" }],
+    confirmRequired: [],
+    nativeTools: false,
+    executeTool: async (name, args) => {
+      seen.push({ name, args });
+      return { success: true, skills: [] };
+    },
+    chat: async () => ({ message: { content: '<tool_call>{"tool":"list_skills","params":{}}', tool_calls: [] } }),
+  });
+  assert.deepEqual(seen, [{ name: "list_skills", args: {} }]);
+});

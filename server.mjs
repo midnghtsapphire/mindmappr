@@ -22,6 +22,11 @@ const execAsync = promisify(exec);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = parseInt(process.env.PORT || "3005");
+// Which network address to listen on. Unset keeps the old behavior (all
+// addresses), which the Docker / DigitalOcean deployment needs. The laptop
+// launcher sets BIND_ADDRESS=127.0.0.1 so the app is reachable only from the
+// laptop itself.
+const BIND_ADDRESS = (process.env.BIND_ADDRESS || "").trim();
 // Resolve LLM key: prefer LLM_API_KEY, fall back to OPENROUTER_API_KEY
 const LLM_API_KEY = process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || "";
 const LLM_BASE_URL = "https://openrouter.ai/api/v1";
@@ -5181,8 +5186,8 @@ app.get("/mindmappr/*", (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 // ── Start ───────────────────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════════════
-app.listen(PORT, () => {
-  console.log(`MindMappr Agent v9.4 \u2014 Command Center + Content Studio + Activity Window + Rex Tools + Legal + Stripe + GitHub Data Sync running on port ${PORT}`);
+app.listen(PORT, ...(BIND_ADDRESS ? [BIND_ADDRESS] : []), () => {
+  console.log(`MindMappr Agent v9.4 \u2014 Command Center + Content Studio + Activity Window + Rex Tools + Legal + Stripe + GitHub Data Sync running on port ${PORT}${BIND_ADDRESS ? ` (bound to ${BIND_ADDRESS})` : ""}`);
   console.log(`Agents online: ${Object.values(getAllAgentDefinitions()).map(a => a.name).join(", ")}`);
   loadAndStartSchedules();
 

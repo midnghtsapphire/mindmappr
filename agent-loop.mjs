@@ -166,20 +166,127 @@ function parseToolLine(rest) {
   return { name, args: { _positional: rawArgs.split(":").map((part) => part.trim()) } };
 }
 
+// Small local models (Gemma 3 has no tool-call tokens) often write a tool call
+// as text and get the wrapper wrong: the closing tag is missing or cut off, the
+// JSON sits in a code fence, uses name/arguments instead of tool/params, or has
+// words after it. These helpers read all of those. They only accept a COMPLETE
+// JSON object; a call cut off in the middle of its arguments is never guessed.
+const TOOL_NAME_KEYS = ["tool", "name", "tool_name", "function"];
+const TOOL_ARG_KEYS = ["params", "arguments", "parameters", "args", "input"];
+const MAX_SCAN_CHARS = 200000;
+
+// First complete JSON object in `text` that parses, or null.
+function firstJsonObject(text, from = 0) {
+  const limit = Math.min(text.length, from + MAX_SCAN_CHARS);
+  let start = text.indexOf("{", from);
+  while (start !== -1 && start < limit) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < limit; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            return { value: JSON.parse(text.slice(start, i + 1)), end: i + 1 };
+          } catch { break; }
+        }
+      }
+    }
+    start = text.indexOf("{", start + 1);
+  }
+  return null;
+}
+
+// Turn a parsed object into { name, args }, or null when it is not a tool call.
+// `loose` is for JSON found outside a <tool_call> tag. There we also need the
+// shape of a call (a "tool" key, or a name plus arguments) so ordinary JSON in
+// an answer is not run as a tool.
+function callFromObject(obj, { loose = false } = {}) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  let name = "";
+  let nameKey = "";
+  for (const key of TOOL_NAME_KEYS) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim()) { name = value.trim(); nameKey = key; break; }
+    if (key === "function" && value && typeof value === "object" && typeof value.name === "string" && value.name.trim()) {
+      return callFromObject(value, { loose });
+    }
+  }
+  if (!name) return null;
+  const argKey = TOOL_ARG_KEYS.find((key) => obj[key] !== undefined);
+  if (loose && nameKey !== "tool" && !argKey) return null;
+  const raw = argKey ? obj[argKey] : {};
+  const args = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? raw
+    : (typeof raw === "string" ? parseArguments(raw) : {});
+  return { name, args: args && typeof args === "object" && !Array.isArray(args) ? args : { input: args } };
+}
+
+function stripFence(text) {
+  const fenced = text.match(/^\s*```[a-zA-Z_]*\s*([\s\S]*?)(?:```|$)/);
+  return fenced ? fenced[1] : text;
+}
+
+// Reads tool calls written as text. Order of attempts:
+//   1. <tool_call>...</tool_call>, also when the closing tag is missing or cut off
+//   2. JSON inside a code fence (json, tool_code, tool_call or plain)
+//   3. a reply that is just a JSON tool call, with or without words after it
+// A later step only runs when an earlier step found nothing.
+function parseTaggedToolCalls(text) {
+  const calls = [];
+  const openRe = /<tool_call>/gi;
+  const opens = [];
+  let open;
+  while ((open = openRe.exec(text))) opens.push(open.index + open[0].length);
+  opens.forEach((from, index) => {
+    const nextOpen = index + 1 < opens.length ? opens[index + 1] - "<tool_call>".length : text.length;
+    const closeAt = text.slice(from, nextOpen).search(/<\/tool_call>/i);
+    const region = text.slice(from, closeAt === -1 ? nextOpen : from + closeAt);
+    const found = firstJsonObject(stripFence(region));
+    const call = found && callFromObject(found.value);
+    if (call) calls.push(call);
+  });
+  return calls;
+}
+
+function parseFencedToolCalls(text) {
+  const calls = [];
+  const fenceRe = /```[a-zA-Z_]*\s*([\s\S]*?)```/g;
+  let match;
+  while ((match = fenceRe.exec(text))) {
+    const found = firstJsonObject(match[1]);
+    const call = found && callFromObject(found.value, { loose: true });
+    if (call) calls.push(call);
+  }
+  return calls;
+}
+
+function parseBareToolCall(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) return [];
+  const found = firstJsonObject(trimmed);
+  const call = found && callFromObject(found.value, { loose: true });
+  return call ? [call] : [];
+}
+
 export function parseTextToolCalls(text) {
   const calls = [];
   let plan = null;
   if (typeof text !== "string" || !text.trim()) return { calls, plan };
-  const toolCallRe = /<tool_call>([\s\S]*?)<\/tool_call>/g;
-  let match;
-  while ((match = toolCallRe.exec(text))) {
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      const name = parsed && (parsed.tool || parsed.name);
-      if (!name) continue;
-      calls.push({ name, args: parsed.params || parsed.arguments || {} });
-    } catch { /* skip a malformed block */ }
-  }
+  let tagged = parseTaggedToolCalls(text);
+  if (tagged.length === 0) tagged = parseFencedToolCalls(text);
+  if (tagged.length === 0) tagged = parseBareToolCall(text);
+  calls.push(...tagged);
   const planMatch = text.match(/<task_plan>([\s\S]*?)<\/task_plan>/);
   if (planMatch) {
     try {
