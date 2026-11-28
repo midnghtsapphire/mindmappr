@@ -264,7 +264,9 @@ export async function runAgentLoop(options = {}) {
   const originalMessages = messages.map((message) => ({ ...message }));
   const tools = Array.isArray(options.tools) ? options.tools : [];
   const executeTool = options.executeTool;
-  const maxSteps = clamp(options.maxSteps, DEFAULT_MAX_STEPS, 1, 32);
+  // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+  // const maxSteps = clamp(options.maxSteps, DEFAULT_MAX_STEPS, 1, 32);
+  const maxSteps = 1;
   const deadline = Date.now() + clamp(options.timeoutMs, DEFAULT_TIMEOUT_MS, 1000, 600000);
   const maxOutputChars = clamp(options.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, 200, 100000);
   const confirmRequired = new Set(Array.isArray(options.confirmRequired) ? options.confirmRequired : CONFIRM_REQUIRED_TOOLS);
@@ -324,6 +326,9 @@ export async function runAgentLoop(options = {}) {
   };
 
   try {
+    // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+    // Kept as `while` so the tools-unsupported retry `continue` still parses, but
+    // maxSteps is 1 and tool results are not fed back into another model round.
     while (steps < maxSteps && Date.now() <= deadline) {
       let response;
       try {
@@ -345,7 +350,9 @@ export async function runAgentLoop(options = {}) {
           content: message.content ?? null,
           tool_calls: nativeCalls,
         });
-        const outcomes = await Promise.all(nativeCalls.map((call) => invokeOne(call.function.name, parseArguments(call.function.arguments))));
+        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+        // const outcomes = await Promise.all(nativeCalls.map((call) => invokeOne(call.function.name, parseArguments(call.function.arguments))));
+        const outcomes = await Promise.all(nativeCalls.slice(0, 1).map((call) => invokeOne(call.function.name, parseArguments(call.function.arguments))));
         outcomes.forEach((outcome, index) => {
           record(outcome, { via: "native" });
           messages.push({
@@ -354,7 +361,8 @@ export async function runAgentLoop(options = {}) {
             content: truncateToolOutput(outcome.result, maxOutputChars),
           });
         });
-        continue;
+        // continue;
+        return { text: formatToolFeedback(outcomes, maxOutputChars), trace, steps, stopReason: "disabled_loop", usage };
       }
 
       const content = typeof message.content === "string" ? message.content : "";
@@ -368,7 +376,9 @@ export async function runAgentLoop(options = {}) {
       const feedback = [];
       if (hasPlan) {
         const prior = {};
-        for (let i = 0; i < parsed.plan.length; i++) {
+        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+        // for (let i = 0; i < parsed.plan.length; i++) {
+        for (let i = 0; i < Math.min(1, parsed.plan.length); i++) {
           if (steps >= maxSteps || Date.now() > deadline) {
             stopReason = Date.now() > deadline ? "timeout" : "max_steps";
             break;
@@ -385,14 +395,18 @@ export async function runAgentLoop(options = {}) {
       }
       if (parsed.calls.length > 0 && steps < maxSteps && Date.now() <= deadline) {
         steps += 1;
-        const outcomes = await Promise.all(parsed.calls.map((call) => invokeOne(call.name, call.args)));
+        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+        // const outcomes = await Promise.all(parsed.calls.map((call) => invokeOne(call.name, call.args)));
+        const outcomes = await Promise.all(parsed.calls.slice(0, 1).map((call) => invokeOne(call.name, call.args)));
         outcomes.forEach((outcome) => {
           record(outcome, { via: "text" });
           feedback.push(outcome);
         });
       }
       if (feedback.length > 0) {
-        messages.push({ role: "user", content: formatToolFeedback(feedback, maxOutputChars) });
+        // DISABLED 2026-11-28 by CorpusBot at Audrey's request: looping
+        // messages.push({ role: "user", content: formatToolFeedback(feedback, maxOutputChars) });
+        return { text: formatToolFeedback(feedback, maxOutputChars), trace, steps, stopReason: "disabled_loop", usage };
       }
     }
   } catch (err) {
