@@ -87,6 +87,7 @@ The default index folder is `%USERPROFILE%\mindmappr-brain\index` (`mindmappr-br
 | `MINDMAPPR_INDEX_DIR` | home `mindmappr-brain/index` | Folder that holds `chunks.json` and `embeddings.json` |
 | `MINDMAPPR_INDEX_TOP_K` | `5` | How many notes to attach (maximum 20) |
 | `LM_STUDIO_API_KEY` | empty | Sent as a bearer token only when set. LM Studio does not require one. |
+| `BIND_ADDRESS` | unset: listen on all addresses (what the Docker / DigitalOcean container needs) | Set to `127.0.0.1` to listen on this computer only. The laptop launcher sets it. |
 | `LM_STUDIO_TIMEOUT_MS` | `120000` | How long to wait for a chat completion before using the existing OpenRouter path |
 | `LM_STUDIO_LOOKUP_TIMEOUT_MS` | `5000` | How long to wait for `/models` and `/embeddings` |
 
