@@ -14,6 +14,7 @@ import nodemailer from "nodemailer";
 import { initRexTools, executeTool as executeRexTool, getToolListForPrompt, TOOL_REGISTRY, EXTRA_TOOLS } from "./rex-tools.mjs";
 import { initDiscord, startDiscordBot, sendDiscordNotification, getDiscordStatus, disconnectDiscord, getDiscordClient } from "./discord-connector.mjs";
 import { ChannelType } from "discord.js";
+import { spacesConfigured, restoreFromSpaces, snapshotToSpaces, startSpacesTimer, getSpacesStatus } from "./spaces-backup.mjs";
 import { restoreFromGitHub, markDirty, markDbDirty, syncToGitHub, fullSync, startSyncTimer, stopSyncTimer, getSyncStatus } from "./github-sync.mjs";
 import { KnowledgeIndex } from "./knowledge-index.mjs";
 import { runAgentLoop, registryToTools } from "./agent-loop.mjs";
@@ -128,8 +129,18 @@ function friendlyError(err, label) {
 // ── GitHub Data Restore (runs BEFORE DB init) ──────────────────────────────
 // ══════════════════════════════════════════════════════════════════════════════
 const DB_PATH = join(DATA_DIR, "mindmappr.db");
+let restoredFromSpaces = false;
 try {
-  if (GITHUB_PAT) {
+  // DigitalOcean Spaces snapshots (when DO_SPACES_* is set) are newer than the
+  // GitHub backup, so they win. GitHub restore is the fallback.
+  if (spacesConfigured()) restoredFromSpaces = await restoreFromSpaces(DATA_DIR, DB_PATH);
+} catch (err) {
+  console.error("[SpacesBackup] Restore failed (continuing):", err.message);
+}
+try {
+  if (restoredFromSpaces) {
+    console.log("[DataSync] Restored from DigitalOcean Spaces — skipping GitHub restore");
+  } else if (GITHUB_PAT) {
     console.log("[DataSync] Restoring data from GitHub before DB init...");
     await restoreFromGitHub(DATA_DIR, DB_PATH, GITHUB_PAT);
   } else {
@@ -4157,6 +4168,7 @@ app.get("/api/health", (_, res) => {
     status: "ok",    service: "MindMappr Agent v9.4 \u2014 Command Center + Content Studio + Activity Window + Rex Tools + Google Workspace + Legal + Stripe + GitHub Data Sync",
     version: "9.4.0", features: ["multi_step_planner", "long_term_memory", "error_recovery", "cron_scheduler", "agent_system", "task_history", "content_studio", "ai_content_composer", "algorithm_scorer", "brain_dump", "content_repurposer", "content_coach", "account_researcher", "activity_window", "rex_tool_use", "sqlite_connections", "connection_validation", "telegram_bot", "discord_bot", "openclaw_skills_hub", "web_search", "discord_channel_mgmt", "google_calendar", "stripe_integration", "legal_agent", "auto_connect", "github_data_sync"],
     dataSyncStatus: getSyncStatus(),
+    spacesBackup: getSpacesStatus({ includeError: false }),
     skillsCount: db.prepare("SELECT COUNT(*) as c FROM skills WHERE enabled = 1").get().c,
     skillsSources: db.prepare("SELECT source, COUNT(*) as count FROM skills WHERE enabled = 1 GROUP BY source").all(),
     agents: Object.keys(getAllAgentDefinitions()),
@@ -5162,6 +5174,7 @@ app.post("/api/sync", async (req, res) => {
       markDbDirty();
       result = await syncToGitHub(true);
     }
+    if (spacesConfigured()) result = { ...(result || {}), spaces: await snapshotToSpaces(DATA_DIR, db, { force: !!full }) };
     res.json({ success: true, data: result });
   } catch (e) {
     console.error("[DataSync] Manual sync error:", e.message);
@@ -5170,7 +5183,7 @@ app.post("/api/sync", async (req, res) => {
 });
 
 app.get("/api/sync/status", (_, res) => {
-  res.json({ success: true, data: getSyncStatus() });
+  res.json({ success: true, data: { ...getSyncStatus(), spaces: getSpacesStatus() } });
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -5193,6 +5206,7 @@ app.listen(PORT, ...(BIND_ADDRESS ? [BIND_ADDRESS] : []), () => {
 
   // Start GitHub data sync timer (debounced, every 30s)
   startSyncTimer();
+  startSpacesTimer(DATA_DIR, db);
 
   // Set up Telegram webhook after a short delay to ensure server is ready
   setTimeout(setupTelegramWebhook, 5000);

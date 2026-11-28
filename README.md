@@ -105,3 +105,22 @@ The default index folder is `%USERPROFILE%\mindmappr-brain\index` (`mindmappr-br
 ```bash
 node --test tests/knowledge-index.test.mjs
 ```
+## Memory backup to DigitalOcean Spaces
+
+The DigitalOcean App Platform container is ephemeral, so MindMappr's memory (`data/` notes, chat sessions, and `mindmappr.db`) has to be copied off it. `spaces-backup.mjs` does that to a **private** DigitalOcean Spaces bucket (any S3-compatible endpoint works). It is off until these env vars exist (set them as DO app secrets, never in the repo):
+
+| Variable | Meaning |
+| --- | --- |
+| `DO_SPACES_KEY`, `DO_SPACES_SECRET` | Spaces access key limited to the one bucket |
+| `DO_SPACES_BUCKET`, `DO_SPACES_REGION` | Bucket name and region, for example `sfo3` |
+| `DO_SPACES_ENDPOINT` | Optional. Default `https://<region>.digitaloceanspaces.com` |
+| `DO_SPACES_PREFIX` | Optional. Default `mindmappr/` |
+| `DO_SPACES_MIN_INTERVAL_MIN` | Optional. Minutes between snapshots, default 60. Nothing is uploaded when nothing changed |
+| `DO_SPACES_PATH_STYLE` | Optional. `1` for local S3 servers such as MinIO |
+
+- **Append-only:** each snapshot is written under `snapshots/<UTC timestamp>/` with a `manifest.json` written last. The code only sends PUT, GET and list requests, never DELETE, and never overwrites a key. To cap storage growth, add a bucket lifecycle rule in the DO control panel instead of deleting from code.
+- **Private:** no ACL is ever sent. Keep the bucket private with "Restrict File Listing" on.
+- **Restore:** at startup, before the database opens, the newest complete snapshot is restored (each file is checked against its SHA-256). If Spaces is not configured or empty, the existing GitHub restore runs as before.
+- **Secrets:** `data/api_keys.json` is never uploaded. The database snapshot does include the `connections` table, so use a bucket-scoped key.
+- **Check it:** `GET /api/health` shows `spacesBackup` (enabled, last snapshot id and time). `POST /api/sync` forces a snapshot. `GET /api/sync/status` also shows the last error.
+- **Test:** `node --test tests/spaces-backup.test.mjs` runs against a local fake S3 server with no credentials.
