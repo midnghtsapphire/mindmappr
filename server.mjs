@@ -1,3 +1,4 @@
+import {localFactoryGate} from "./local-factory.mjs";
 import express from "express";
 import {installFactory} from "./factory.mjs";
 import cors from "cors";
@@ -29,6 +30,8 @@ const PORT = parseInt(process.env.PORT || "3005");
 // launcher sets BIND_ADDRESS=127.0.0.1 so the app is reachable only from the
 // laptop itself.
 const BIND_ADDRESS = (process.env.BIND_ADDRESS || "").trim();
+const localFactory = process.env.MINDMAPPR_LOCAL_FACTORY === "1";
+if (localFactory) app.use(localFactoryGate(BIND_ADDRESS, PORT));
 // Resolve LLM key: prefer LLM_API_KEY, fall back to OPENROUTER_API_KEY
 const LLM_API_KEY = process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || "";
 const LLM_BASE_URL = "https://openrouter.ai/api/v1";
@@ -1817,6 +1820,7 @@ app.use((req, _res, next) => {
 
 // Auth middleware — protect everything except login, health, and Google OAuth
 app.use((req, res, next) => {
+  if (localFactory) return next(); // Already restricted by localFactoryGate, before all routes.
   if (req.path === "/api/auth/login" || req.path === "/api/health" || req.path === "/api/telegram/webhook" || req.path === "/api/google/auth" || req.path === "/api/google/callback") return next();
   const cookies = parseCookies(req.headers.cookie);
   if (isValidSession(cookies.mm_session)) return next();
@@ -1826,10 +1830,11 @@ app.use((req, res, next) => {
 installFactory(app, {
   invokeAgent,
   session: req => {
+    if (localFactory) return req.factorySession;
     const id=parseCookies(req.headers.cookie).mm_session;
     return isValidSession(id) ? id : null;
   },
-  configured: () => Boolean(process.env.APP_PASSWORD?.trim())
+  configured: () => localFactory || Boolean(process.env.APP_PASSWORD?.trim())
 });
 app.use("/mindmappr", (req,res,next)=>{
   if (/^\/factory\.(html|js)$/i.test(req.path)) {
@@ -5220,6 +5225,15 @@ app.get("/mindmappr/*", (req, res) => {
 // ── Start ───────────────────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════════════
 app.listen(PORT, ...(BIND_ADDRESS ? [BIND_ADDRESS] : []), () => {
+  if (localFactory) {
+    const url = "http://127.0.0.1:3005/mindmappr/factory.html";
+    console.log("Local software factory: " + url);
+    if (process.platform === "win32") {
+      import("node:child_process").then(({spawn}) => {
+        spawn("explorer.exe", [url], {stdio:"ignore"}).on("error", () => console.warn("Open " + url));
+      });
+    }
+  }
   console.log(`MindMappr Agent v9.4 \u2014 Command Center + Content Studio + Activity Window + Rex Tools + Legal + Stripe + GitHub Data Sync running on port ${PORT}${BIND_ADDRESS ? ` (bound to ${BIND_ADDRESS})` : ""}`);
   console.log(`Agents online: ${Object.values(getAllAgentDefinitions()).map(a => a.name).join(", ")}`);
   loadAndStartSchedules();
