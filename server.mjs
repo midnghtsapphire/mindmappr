@@ -1,4 +1,5 @@
 import express from "express";
+import {installFactory} from "./factory.mjs";
 import cors from "cors";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, readFileSync, writeFileSync, appendFileSync, createWriteStream } from "fs";
 import { join, dirname, extname, basename } from "path";
@@ -1288,13 +1289,13 @@ async function postChatCompletion({ url, headers, model, messages, tools, native
   throw lastErr;
 }
 
-async function completeWithTools(messages, { model, maxTokens, referer, title }) {
+async function completeWithTools(messages, { model, maxTokens, referer, title, factory = false }) {
   const limits = agentLoopLimits();
   try {
     return await runAgentLoop({
       messages,
-      tools: toolSchemas(),
-      executeTool: (name, args) => executeRegisteredTool(name, args),
+      tools: factory ? [] : toolSchemas(),
+      executeTool: factory ? undefined : (name, args) => executeRegisteredTool(name, args),
       bindArgs: bindToolArgs,
       maxSteps: limits.maxSteps,
       timeoutMs: limits.timeoutMs,
@@ -1334,14 +1335,14 @@ async function callAgentLLM(agentName, messages, maxTokens = 16384, options = {}
 
   const savedModelIsExplicit = !AGENT_DEFINITIONS[agentName];
   if (options.useLocalNotes && !savedModelIsExplicit) {
-    const local = await tryLearnedLocalAnswer(messages, { maxTokens });
+    const local = await tryLearnedLocalAnswer(messages, { maxTokens, factory: options.factory });
     if (local.ok && typeof local.text === "string") {
       const elapsed = Date.now() - startTime;
       if (agentState[agentName]) {
         agentState[agentName].lastActivity = new Date().toISOString();
         agentState[agentName].taskCount++;
       }
-      return { text: local.text, usage: {}, elapsed, model, trace: local.trace || [] };
+      return { text: local.text, usage: {}, elapsed, model: local.model, provider: "LM Studio", trace: local.trace || [] };
     }
   }
 
@@ -1350,6 +1351,7 @@ async function callAgentLLM(agentName, messages, maxTokens = 16384, options = {}
     maxTokens,
     referer: "https://mind-mappr.com",
     title: `MindMappr-${agent.name}`,
+    factory: options.factory,
   });
   const elapsed = Date.now() - startTime;
   if (result.success === false) throw new Error(result.error || `${agent.name} LLM error`);
@@ -1401,7 +1403,9 @@ async function invokeAgent(agentName, userMessage, sessionId = null, options = {
   try {
     // Inject memory context for Rex
     let systemPrompt = agent.systemPrompt;
-    if (agentName === "rex") {
+    if (options.factory) {
+      systemPrompt = 'You are '+agent.name+' on the Mindmappr software factory team. '+agent.role+'. Work only on the requested software deliverable. All tools are disabled. Return plain Markdown with concrete code where requested. Keep private context out of your answer.';
+    } else if (agentName === "rex") {
       const memCtx = getMemoryContext();
       if (memCtx) systemPrompt += `\n\n[MEMORY — What you know about this user]\n${memCtx}`;
     }
@@ -1454,6 +1458,7 @@ async function invokeAgent(agentName, userMessage, sessionId = null, options = {
       text: finalText,
       agent: agentName,
       agentDisplay: agent.name,
+      ...(options.factory ? { model: result.model, provider: result.provider || "OpenRouter" } : {}),
       cost: Math.round(cost * 100000) / 100000,
       elapsed: totalElapsed,
       tokens: totalInputTokens + totalOutputTokens,
@@ -1595,7 +1600,7 @@ async function doLogin(e){
   const pw=document.getElementById('pw').value;
   const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});
   const d=await r.json();
-  if(d.success){window.location.href='/mindmappr';}
+  if(d.success){if(location.pathname==='/mindmappr/factory.html') location.reload(); else window.location.href='/mindmappr';}
   else{document.getElementById('err').style.display='block';document.getElementById('pw').value='';}
 }
 </script></body></html>`;
@@ -1818,6 +1823,21 @@ app.use((req, res, next) => {
   if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Unauthorized" });
   return res.send(LOGIN_PAGE);
 });
+installFactory(app, {
+  invokeAgent,
+  session: req => {
+    const id=parseCookies(req.headers.cookie).mm_session;
+    return isValidSession(id) ? id : null;
+  },
+  configured: () => Boolean(process.env.APP_PASSWORD?.trim())
+});
+app.use("/mindmappr", (req,res,next)=>{
+  if (/^\/factory\.(html|js)$/i.test(req.path)) {
+    res.set('Cache-Control','no-store');
+    res.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  }
+  next();
+});
 app.use("/mindmappr", express.static(join(__dirname, "public")));
 app.use("/mindmappr/uploads", express.static(UPLOADS_DIR));
 app.get("/", (_, res) => res.redirect("/mindmappr"));
@@ -1885,8 +1905,8 @@ async function tryLearnedLocalAnswer(messages, options = {}) {
   try {
     const result = await knowledgeIndex.answer(Array.isArray(messages) ? messages : [], {
       maxTokens: options.maxTokens,
-      tools: toolSchemas(),
-      executeTool: (name, args) => executeRegisteredTool(name, args),
+      tools: options.factory ? [] : toolSchemas(),
+      executeTool: options.factory ? undefined : (name, args) => executeRegisteredTool(name, args),
       userConfirmed: options.userConfirmed,
     });
     if (result.ok && typeof result.text === "string") {

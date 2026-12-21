@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Software factory | Mindmappr</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f7ff;color:#0c1931;font:16px/1.5 system-ui,sans-serif}main{max-width:830px;margin:auto;padding:30px 5%}nav,section,footer{display:flex;gap:15px;align-items:center;justify-content:space-between;flex-wrap:wrap}a{color:#124bd3}h1{letter-spacing:-.05em;font-size:clamp(2rem,5vw,3rem);margin:40px 0 0}form,article{background:white;padding:24px;border:1px solid #dbe4f5;border-radius:16px;margin:18px 0}p{color:#44546d}textarea{width:100%;min-height:210px;margin:14px 0;padding:14px;border:1px solid #9caecc;border-radius:10px;font:inherit}button,footer a{font:inherit;font-weight:bold;border:0;border-radius:10px;background:#1459f9;color:white;padding:12px 18px;cursor:pointer;text-decoration:none}button:disabled{opacity:.5;cursor:wait}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.65 monospace}summary{font-weight:bold;cursor:pointer;padding:13px 0}details{border-top:1px solid #dae1ed}#status{font-weight:bold;color:#1647ae}input{max-width:100%}
+</style><script src="factory.js" defer></script></head>
+<body><main><nav><a href="/mindmappr/">Mindmappr</a><a href="https://oaudrey.com/mindmappr/">oAudrey</a></nav>
+<h1>Software factory</h1><p>Processor identifies the requirements. Rex writes code and tests. Watcher reviews the draft, then Rex revises it.</p>
+<form><section><label for="brief"><b>Review your brief</b></label><label>Import <input id="file" type="file" accept=".txt,.md"></label></section>
+<textarea maxlength="8000" id="brief" placeholder="Describe the change, relevant code and acceptance criteria." required></textarea>
+<p>Runs use your configured models and may incur charges. Mindmappr records tasks in its history. Keep secrets out of the brief. The agents draft code and tests here. They cannot execute commands, push changes or merge.</p>
+<button id="run" disabled>Approve and run</button></form>
+<div role="status" id="status">Checking your session…</div><div id="result"></div></main></body></html>
